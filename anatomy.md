@@ -68,25 +68,7 @@ All models must be evaluated on **identical unseen test sequences** using identi
 | **Hybrid Physics + ML (primary)** | **Proposed Model** | `lambda_hat_hybrid = XGBoost(x, lambda_hat_Omori, lambda_hat_ETAS, lambda_hat_RJ)`; Poisson loss | **Our target model** (CPU-friendly) |
 | **Multiplicative hybrid (ablation)** | Physics + ML | `lambda_hat_hybrid = lambda_hat_physics * exp(ML(x))` | Ablation that isolates the value of the residual correction |
 
-The table uses plain-text notation for reliable GitHub rendering. The corresponding mathematical definitions are:
 
-**Primary stacked Poisson hybrid**
-$$
-\\hat{\\lambda}_{\\text{hybrid}}(x) =
-f_{\\text{XGB}}\\left(
-x, \\hat{\\lambda}_{\\text{Omori}}(x),
-\\hat{\\lambda}_{\\text{ETAS}}(x),
-\\hat{\\lambda}_{\\text{RJ-89}}(x),
-\\hat{\\lambda}_{\\text{Poisson}}(x)
-\\right)
-$$
-
-**Multiplicative hybrid ablation**
-$$
-\\hat{\\lambda}_{\\text{hybrid}}(x) =
-\\hat{\\lambda}_{\\text{physics}}(x) \\cdot
-\\exp\\left(f_{\\text{XGB}}(x)\\right)
-$$
 
 
 ### 3.1 Reasenberg–Jones (RJ) & ETAS Explained
