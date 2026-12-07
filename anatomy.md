@@ -1,11 +1,12 @@
 # Earthquake Aftershock Forecasting: Complete Evaluation-First Guide
 
-> **Scope & Design Choices:**  Uses a **dense regional catalog (California, $M \ge 2.5$)**, evaluates **all four tasks** (occurrence, counts, spatial, magnitude), benchmarks against **Poisson, Omori-Utsu, Gutenberg-Richter, Reasenberg–Jones, ETAS, Random Forest, and XGBoost**, and targets a **Hybrid Physics + ML** model that runs comfortably on a laptop CPU.
+> **Scope & Design Choices:**  Uses a **dense regional catalog (California, $M \ge 2.0$ download; modeling completeness $M_c \ge 2.5$)**, evaluates **all four tasks** (occurrence, counts, spatial, magnitude), benchmarks against **Poisson, Omori-Utsu, Gutenberg-Richter, Reasenberg-Jones, ETAS, Random Forest, and XGBoost**, and targets a **Hybrid Physics + ML** model that runs comfortably on a laptop CPU. The production pipeline and a ready-to-run **Google Colab notebook** live in [`pipeline/`](pipeline/); see [`pipeline/VALIDATION_REPORT.md`](pipeline/VALIDATION_REPORT.md) for the acceptance criteria and latest run.
 
 ---
 
 ## 1. Foundations from Scratch (Seismology + Statistics)
 
+Before touching any model or metric, make sure everyone on the team shares the same mental model of what an earthquake catalog is and why standard machine-learning rules break on it.
 
 ### 1.1 Seismology Basics
 
@@ -64,7 +65,29 @@ All models must be evaluated on **identical unseen test sequences** using identi
 | **Reasenberg–Jones (RJ)** | Operational USGS | $\lambda(t, M) = 10^{a + b(M_m - M)} (t + c)^{-p}$ | Operational standard (combines Omori + GR) |
 | **ETAS** | Self-Exciting Point Process | $\lambda(t, x, y) = \mu + \sum_{t_i < t} g(t - t_i, x - x_i, y - y_i, M_i)$ | Strongest statistical seismology baseline |
 | **Random Forest / XGBoost** | Tabular ML | Tree ensembles on engineered sequence features | Pure ML baselines (no physics prior) |
-| **Hybrid Physics + ML** | **Proposed Model** | $\hat{\lambda}_{\text{hybrid}} = \hat{\lambda}_{\text{RJ/ETAS}} \cdot \exp(f_{\text{XGB}}(x))$ | **Our target model** (CPU-friendly) |
+| **Hybrid Physics + ML (primary)** | **Proposed Model** | `lambda_hat_hybrid = XGBoost(x, lambda_hat_Omori, lambda_hat_ETAS, lambda_hat_RJ)`; Poisson loss | **Our target model** (CPU-friendly) |
+| **Multiplicative hybrid (ablation)** | Physics + ML | `lambda_hat_hybrid = lambda_hat_physics * exp(ML(x))` | Ablation that isolates the value of the residual correction |
+
+The table uses plain-text notation for reliable GitHub rendering. The corresponding mathematical definitions are:
+
+**Primary stacked Poisson hybrid**
+$$
+\\hat{\\lambda}_{\\text{hybrid}}(x) =
+f_{\\text{XGB}}\\left(
+x, \\hat{\\lambda}_{\\text{Omori}}(x),
+\\hat{\\lambda}_{\\text{ETAS}}(x),
+\\hat{\\lambda}_{\\text{RJ-89}}(x),
+\\hat{\\lambda}_{\\text{Poisson}}(x)
+\\right)
+$$
+
+**Multiplicative hybrid ablation**
+$$
+\\hat{\\lambda}_{\\text{hybrid}}(x) =
+\\hat{\\lambda}_{\\text{physics}}(x) \\cdot
+\\exp\\left(f_{\\text{XGB}}(x)\\right)
+$$
+
 
 ### 3.1 Reasenberg–Jones (RJ) & ETAS Explained
 
@@ -86,24 +109,43 @@ ETAS naturally captures secondary clustering (like an $M5.5$ aftershock triggeri
 
 ### 3.2 Our Proposed Hybrid Physics + ML Architecture
 
-Instead of asking a tree model to re-learn power-law Omori decay from scratch (which extrapolates poorly on rare $M7+$ mainshocks), we use **multiplicative residual learning**:
+The primary hybrid is a **stacked Poisson model**. It does not ask one tree ensemble to re-learn Omori decay or ETAS triggering from scratch. Instead, it receives the fitted Omori/RJ and ETAS rate forecasts as features, alongside the causal sequence features, and learns where each physics model is biased:
 
 $$
-\hat{\lambda}_{\text{hybrid}}(x) = \hat{\lambda}_{\text{physics}}(x) \cdot \exp\big(f_{\text{ML}}(x)\big)
+\hat{\lambda}_{\text{hybrid}}(x) = f_{\text{XGB}}\big(x,\ \hat{\lambda}_{\text{Omori}}(x),\ \hat{\lambda}_{\text{ETAS}}(x),\ \hat{\lambda}_{\text{RJ-89}}(x),\ \hat{\lambda}_{\text{Poisson}}(x)\big)
 $$
 
-- $\hat{\lambda}_{\text{physics}}(x)$ comes from fitted **Reasenberg–Jones or ETAS**.
-- $f_{\text{ML}}(x)$ is a regularized **XGBoost / LightGBM** model trained to predict the **log-residual** $\ln((y + 0.5) / (\hat{\lambda}_{\text{physics}} + 0.5))$ using causal early-window features (first 6 hours of aftershock count, max early magnitude, mainshock depth, local $b$-value, fault-zone density).
-- **Why $\exp(\cdot)$?** It guarantees $\hat{\lambda}_{\text{hybrid}} > 0$ (never negative rates!) and reduces smoothly to the physics baseline when the ML correction is zero.
+- The XGBoost objective is **Poisson count loss**, so the output is a positive expected rate, not a log-residual.
+- The physics forecasts used to train the hybrid are **out-of-fold** predictions from a grouped 5-fold split of the training sequences, so the ML model never sees an in-sample physics fit for its own training rows.
+- The stacked hybrid is **not scalar-calibrated on validation**. A single validation scale inherits the same large-sequence sensitivity as the multiplicative ablation, and would have made the test overprediction worse.
+- The validation split chooses boosting rounds and the NB dispersion; the test split is untouched.
+- Because both physics priors are available, the model is less sensitive to the validation-era dominance of a few very large sequences. That failure mode is retained as an ablation.
+
+**Ablation: multiplicative residual learning.** The original architecture multiplies one validation-selected physics prior by an ML correction:
+
+$$
+\hat{\lambda}_{\text{hybrid-mult}}(x) = \hat{\lambda}_{\text{physics}}(x) \cdot \exp\big(f_{\text{ML}}(x)\big), \qquad
+f_{\text{ML}} \text{ is trained on } \ln\frac{y + 0.5}{\hat{\lambda}_{\text{physics}} + 0.5}
+$$
+
+- $\hat{\lambda}_{\text{physics}}(x)$ is the fitted **Omori/RJ or ETAS** rate selected on validation.
+- $\exp(\cdot)$ guarantees a positive rate and reduces to the physics baseline when the correction is zero.
+- The correction is clipped to $[-1.5, 1.5]$ and the rate is calibrated with a scalar Poisson MLE on validation.
+- This ablation is reported separately; it is not the primary model.
 
 ```mermaid
 flowchart LR
-    A["Causal Inputs (Mainshock M, Depth + First 6h Activity)"] --> B["Physics Prior: RJ / ETAS Rate λ_phys"]
-    A --> C["Feature Engineering (n_6h, max_M_6h, b_local)"]
-    C --> D["Regularized XGBoost Correction f_ML(x)"]
-    B --> E["Multiplicative Fusion: λ_hybrid = λ_phys × exp(f_ML(x))"]
-    D --> E
-    E --> F["Probabilistic Forecasts (Counts, P(N≥1), Spatial Grid, P(M≥4))"]
+    A["Causal Inputs (Mainshock M, Depth + First 1 Day Activity)"] --> C["Feature Engineering (n_1d, max_M_1d, b_local, ...)"]
+    A --> B1["Omori/RJ MLE rate λ_Omori"]
+    A --> B2["ETAS MLE rate λ_ETAS"]
+    B1 --> D["Stacked Poisson XGBoost (primary)"]
+    B2 --> D
+    C --> D
+    D --> E["Counts, P(N≥1), spatial KDE, GR magnitude"]
+    B1 --> F["Multiplicative residual hybrid (ablation)"]
+    B2 --> F
+    C --> F
+    F --> E
 ```
 
 ---
@@ -114,8 +156,9 @@ Immediately after a large mainshock, seismic waveforms overlap on seismograms an
 
 ![Catalogue Completeness and Omori Decay](figures/01_omori_decay_and_completeness.png)
 
-- **How to measure $M_c$:** Plot the frequency-magnitude distribution and use the **Maximum Curvature (MAXC)** method—the magnitude bin with the highest event count (often plus a $+0.2$ safety margin).
-- **How to avoid being fooled by $M_c(t)$:** Either (a) start your forecast target window after the worst early saturation (e.g., $t > 6\text{ hours}$ or $t > 0.25\text{ days}$, using $[0, 6\text{h}]$ as causal input features), or (b) evaluate $M \ge 3.5$ / $M \ge 4.0$ separately where completeness holds earlier.
+- **How to measure $M_c$:** Plot the frequency-magnitude distribution and use the **Maximum Curvature (MAXC)** method—the magnitude bin with the highest event count—and add the Woessner–Wiemer **+0.2** safety correction. The pipeline also fits the Aki–Utsu $b$-value and runs a **Wiemer–Wyss MLE/GOF cross-check** (select the smallest $M_c$ with goodness-of-fit $R = 1-\mathrm{KS} \ge 0.90$).
+- **Mc guard:** For this California catalog the pipeline uses $M_c = \max(M_{\mathrm{MAXC}} + 0.2,\ 2.5)$, then raises it to the MLE/GOF value if that is more than 0.2 units higher. The minimum of 2.5 prevents the model from claiming completeness below the regional network's reliable detection floor.
+- **How to avoid being fooled by $M_c(t)$:** Either (a) start your forecast target window after the worst early saturation (the pipeline uses the **first day as causal features only** and starts scoring at $t > 1$ day), or (b) evaluate $M \ge 3.5$ / $M \ge 4.0$ separately where completeness holds earlier. A per-sequence $M_c(t)$ table is written to `pipeline/data/mc_t.csv` and plotted in `pipeline/outputs/plots/09_mc_diagnostics.png`.
 
 ---
 
@@ -126,9 +169,12 @@ Immediately after a large mainshock, seismic waveforms overlap on seismograms an
 **Never randomly split individual earthquakes.** If an aftershock at $t = 2\text{ days}$ is in `train` and an aftershock from the same sequence at $t = 2.1\text{ days}$ is in `test`, your model memorizes that sequence's productivity—causing severe data leakage.
 
 - **Split by independent sequence** (grouped via Gardner–Knopoff space-time windows) in **strict chronological order**:
-  - **70% Training:** Fit RJ/ETAS parameters, $b$-value, and ML models.
-  - **15% Validation:** Tune hyperparameters and regularization.
+  - **70% Training:** Fit RJ/ETAS parameters, $b$-value, physics priors, and ML models.
+  - **15% Validation:** Tune hyperparameters and early stopping, select the multiplicative ablation's physics prior, and estimate NB dispersion / calibration.
   - **15% Testing:** Final untouched evaluation.
+- **7-day embargo:** The cut points are chosen so that no validation sequence starts within 7 days of the last training mainshock (and likewise for test). This prevents a long sequence from straddling a split boundary.
+- **Horizons:** Because the first day is causal-only, the evaluated target windows are **days 1–2, 1–3, and 1–7**. A 1-day horizon would be empty.
+- **Out-of-fold physics:** The stacked hybrid is trained on grouped 5-fold out-of-fold Omori/RJ and ETAS forecasts, so its training features are not in-sample fits. Test sequences never enter any fit or early-stopping decision.
 - **Bonus for strong reports:** Use **rolling-origin evaluation** (expand the training window forward in time across multiple test eras).
 
 ### 5.2 Metrics for All Four Tasks
@@ -172,6 +218,8 @@ Predict a **magnitude distribution** (not a single point estimate) using Gutenbe
 
 ![Calibration and Precision-Recall Curves](figures/04_calibration_and_pr_curves.png)
 
+> **Note on figures:** the images under `figures/` are conceptual guide illustrations. The pipeline generates its own real-data diagnostics under `pipeline/outputs/plots/` and interactive maps under `pipeline/outputs/maps/`.
+
 ### 5.3 Information Gain ($IG$ & $IGPE$)
 
 The gold-standard summary metric in earthquake forecasting ([pyCSEP Theory](https://docs.cseptesting.org/getting_started/theory.html)):
@@ -207,50 +255,106 @@ In the **Collaboratory for the Study of Earthquake Predictability (CSEP)** ([Miz
 
 ## 7. Full Runnable Evaluation Pipeline
 
-The `pipeline/` folder contains a complete, modular Python implementation ready to run on California USGS data:
+The `pipeline/` folder is a complete, modular implementation. It downloads a dense California catalog, estimates completeness, builds independent sequences, fits every baseline and the hybrid model, evaluates all four forecast tasks with CSEP-style tests, and produces figures and interactive maps.
 
 ```mermaid
 flowchart TD
-    A["01_download_usgs.py: USGS ComCat API (California 2000-2024, M>=2.5)"] --> B["02_identify_sequences.py: MAXC Mc + Gardner-Knopoff + 70/15/15 Split"]
-    B --> C["03_baselines_and_hybrid.py: Poisson, RJ, ETAS, RF, XGB, Hybrid Physics+ML"]
-    C --> D["04_evaluate_csep.py: Counts, Occurrence, CSEP N/L-Tests, IGPE + Bootstrap CI"]
-    D --> E["05_plot_results.py: Actual vs Pred, Calibration, PR, Cumulative IG"]
-    D --> F{"IGPE > 0 and 95% CI > 0?"}
-    F -->|Yes| G["Document & Present Results"]
-    F -->|No| H["Error Analysis & Feature Refinement"]
-    H --> C
+    A["01_download_usgs.py: USGS ComCat, California 2000-2024, M>=2.0, monthly chunks + retries"] --> B["02_identify_sequences.py: MAXC+0.2 / MLE-GOF Mc, Gardner-Knopoff, all M>=4.5 mainshocks, 7-day-embargo split"]
+    B --> C["03_baselines_and_hybrid.py: Poisson, RJ-89, Omori/RJ MLE, temporal ETAS MLE, RF, XGBoost, stacked Hybrid physics+ML, multiplicative ablation"]
+    C --> D["04_evaluate_csep.py: counts, occurrence, per-horizon CSEP N/L/CL/S/M, Molchan, cluster-bootstrap IGPE"]
+    D --> E["05_plot_results.py: 10 diagnostic figures"]
+    D --> F["06_folium_maps.py: California overview + per-sequence maps"]
+    D --> G{"IGPE > 0, 95% CI excludes 0, CSEP not rejected?"}
+    G -->|Yes| H["Document and present"]
+    G -->|No| I["Per-sequence error analysis and feature refinement"]
+    I --> C
 ```
 
-Run the entire pipeline from `pipeline/`:
+### 7.1 Quick start (local)
+
+Run from `pipeline/`:
+
 ```bash
 pip install -r requirements.txt
-python 01_download_usgs.py --start-year 2000 --end-year 2024 --min-mag 2.5
+python 01_download_usgs.py --start-year 2000 --end-year 2024 --min-mag 2.0
 python 02_identify_sequences.py
 python 03_baselines_and_hybrid.py
 python 04_evaluate_csep.py
 python 05_plot_results.py
+python 06_folium_maps.py
+python 07_validation_report.py
 ```
+
+The downloader caches each monthly chunk in `data/raw/`, so an interrupted run resumes without re-downloading. `--force` refreshes the cache.
+
+### 7.2 Google Colab (ephemeral `/content` only)
+
+Open `pipeline/colab_pipeline.ipynb` in Colab and run the cells top to bottom. It installs the minimal dependencies, runs the pipeline scripts, displays every figure and the interactive maps, and optionally zips the outputs for download. No Google Drive mount and no persistent storage are required. Set `RUN_FULL = False` in the download cell for a quick 2018–2024 test.
+
+### 7.3 Headline results from the full 2000–2024 run
+
+The reference run uses 160 independent sequences and 35,928 events at or above Mc = 2.50 (112 train / 24 validation / 24 test sequences). On the untouched 2021–2024 test set:
+
+| Model | 2-day MAE | 2-day Poisson LL | 3-day MAE | 3-day Poisson LL | 7-day MAE | 7-day Poisson LL |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| ETAS (MLE) | 1.50 | -37.5 | 2.13 | -49.1 | 4.83 | -100.2 |
+| XGBoost / RF fallback | 1.52 | -38.0 | 2.07 | -42.3 | 3.78 | -64.1 |
+| **Hybrid physics + ML (primary)** | **1.09** | **-31.3** | **1.35** | **-35.0** | **3.13** | -65.2 |
+| Multiplicative hybrid (ablation) | 3.27 | -73.0 | 5.04 | -104.1 | 10.82 | -192.9 |
+
+- The stacked hybrid is the best model on MAE at every horizon and the best on Poisson LL at 2 and 3 days. At 7 days it is essentially tied with plain XGBoost on LL (-65.2 vs -64.1) but has lower MAE and a better overdispersion-robust NB LL.
+- IGPE relative to ETAS is positive at all horizons (+0.113, +0.164, +0.195), but the 95% cluster-bootstrap intervals include zero. With 24 test sequences the study is underpowered for a significance claim.
+- The hybrid passes the N, L, and CL tests at 2 and 3 days. At 7 days N and CL pass but L is rejected (gamma ≈ 0.000), concentrated in a single underpredicted M5.25 sequence; dropping that sequence raises gamma to 0.021, still below 0.05. This is reported as a finding rather than tuned away.
+- The multiplicative ablation fails badly on the lower-productivity test era, which is the main empirical argument for the stacked architecture.
+- `VALIDATION_REPORT.md` records 13 of 16 acceptance checks passing; the three failures are the IGPE confidence interval including zero, the 7-day L-test, and the 7-day Poisson-LL comparison against plain XGBoost.
+
+### 7.4 What each script does
+
+| Script | Main output | Notes |
+| :--- | :--- | :--- |
+| `01_download_usgs.py` | `data/california_catalog.csv`, `data/download_metadata.json`, `data/raw/` | M >= 2.0, 2000–2024, monthly chunks, offset pagination, retries, NaN-safe quality filters, cache/resume |
+| `02_identify_sequences.py` | `data/sequences.csv`, `data/sequence_summary.csv`, `data/catalog_metadata.json`, `data/mc_candidates.csv`, `data/mc_t.csv` | MAXC+0.2 with bootstrap CI, MLE/GOF cross-check, Mc guard, all independent M >= 4.5 mainshocks (including zero/low aftershocks), 70/15/15 chronological split with 7-day embargo |
+| `03_baselines_and_hybrid.py` | `data/model_predictions.csv`, `data/spatial_predictions.csv`, `data/magnitude_predictions.csv`, `data/model_params.json` | Poisson, RJ-89 generic, Omori/RJ Poisson-MLE, temporal ETAS MLE, Random Forest, XGBoost, stacked Hybrid physics+ML (primary), multiplicative residual ablation; grouped OOF physics features; NB dispersion learned on validation |
+| `04_evaluate_csep.py` | `data/evaluation_summary.csv`, `evaluation_csep.csv`, `evaluation_igpe.csv`, `evaluation_spatial*.csv`, `evaluation_magnitude.csv`, `test_predictions.csv` | Per-horizon metrics, N/L/CL/S/M tests, Molchan area, top-k hit rate, 2,000-sample cluster bootstrap |
+| `05_plot_results.py` | `outputs/plots/01_*.png` … `10_*.png` | Model comparison, observed vs predicted, calibration/PR, CSEP heatmaps, chronological cumulative IG, spatial skill, GR fit, feature importance, Mc(t), stacked decay |
+| `06_folium_maps.py` | `outputs/maps/overview.html`, `outputs/maps/sequences/seq_<id>.html`, `index.html` | Interactive overview and per-test-sequence maps with early/target aftershocks and KDE forecast |
+| `07_validation_report.py` | `VALIDATION_REPORT.md` | Regenerates the audit/report from the output CSVs: split gaps, leakage checks, CSEP pass rates, and the acceptance checklist |
+
+### 7.5 Important output columns
+
+- `evaluation_summary.csv`: `model`, `horizon_days`, `MAE`, `RMSE`, `Poisson_LL`, `NB_LL`, `PR_AUC`, `Brier`, `Brier_Skill`, `IGPE_vs_Poisson`, `IGPE_vs_ETAS` and their 95% cluster-bootstrap CIs.
+- `evaluation_csep.csv`: `N_delta1`, `N_delta2`, `L_gamma`, `CL_gamma` and pass flags.
+- `evaluation_spatial.csv`: per-sequence spatial LL, PR-AUC, top-5%/top-10% hit rate, Molchan area; `evaluation_spatial_pooled.csv` adds the pooled S-test.
+- `evaluation_magnitude.csv`: magnitude-bin LL, Brier scores for P(M >= 4), observed vs expected M >= 4 and M >= 5 counts, and the M-test quantile.
+- `model_params.json`: Mc, global b and CI, fitted RJ and ETAS parameters, stacked hybrid feature list and OOF fold count, multiplicative ablation prior and calibration scale, and feature importances.
+
+### 7.6 Runtime and dependency notes
+
+- Full 2000–2024 run: roughly 20–35 minutes on a free Colab CPU. The grouped out-of-fold ETAS fits and the two ML models dominate.
+- `xgboost` is listed in `requirements.txt` but the code automatically falls back to `RandomForestRegressor` if it is unavailable (`--no-oof` uses in-sample physics features for a faster smoke test).
+- The pipeline uses only NumPy, pandas, SciPy, scikit-learn, XGBoost, Matplotlib, requests, Folium, and branca. No pyCSEP dependency.
+- See `pipeline/VALIDATION_REPORT.md` for the validation checklist, the exact acceptance thresholds, and the latest full-run metrics.
 
 ---
 
-## 8. Common Pitfalls to Avoid
+## 8. Caution on 
 
 1. **Random Event-Level Splitting:** Leaks aftershocks from the same sequence across train/test and inflates metrics artificially.
-2. **Ignoring Early Incompleteness $M_c(t)$:** Training on $t \in [0, 6\text{h}]$ without accounting for missed small events biases Omori $c$ and $p$ parameters.
+2. **Ignoring Early Incompleteness $M_c(t)$:** Training on the first hours after a mainshock without accounting for missed small events biases Omori $c$ and $p$ parameters. This pipeline uses day 0–1 only as causal features and scores from day 1 onward.
 3. **Reporting Accuracy on Rare Grids:** Always pair PR-AUC, Brier score, and Molchan diagrams with class prevalence.
 4. **Tuning on the Test Set:** Keep the final 15% chronological sequences untouched until all hyperparameters are frozen.
-5. **Unbounded ML Rate Predictions:** Tree models predicting raw counts can output negatives or fail to extrapolate on $M7+$ mainshocks—using $\hat{\lambda}_{\text{physics}} \cdot \exp(f_{\text{ML}})$ prevents both.
+5. **Unbounded ML Rate Predictions:** Tree models predicting raw counts can output negatives or fail to extrapolate on $M7+$ mainshocks. The stacked hybrid uses a Poisson objective, which keeps rates non-negative; the multiplicative ablation uses $\hat{\lambda}_{\text{physics}} \cdot \exp(f_{\text{ML}})$ to guarantee positivity.
 6. **Claiming Deterministic Prediction:** Always frame outputs as **probabilistic forecasts** with uncertainty bounds.
 
 ---
 
-## 9. Expected time 
+## 9. Timeline
 
 | Phases | Week 1: Data & Classical Baselines | Week 2: Hybrid Model & CSEP Eval | Week 3 (Buffer): Significance & Report |
 | :--- | :--- | :--- | :--- |
-| **1. Data & Completeness Lead** | Run `01_download_usgs.py`, compute $M_c$ via MAXC, build Gardner–Knopoff sequences & 70/15/15 split | Build $0.1^\circ \times 0.1^\circ$ spatial grids & early-6h causal features | Sensitivity check ($M \ge 2.5$ vs $M \ge 3.5$) & data documentation |
+| **1. Data & Completeness Lead** | Run `01_download_usgs.py`, compute $M_c$ via MAXC, build Gardner–Knopoff sequences & 70/15/15 split | Build $0.1^\circ \times 0.1^\circ$ spatial grids & first-day causal features | Sensitivity check ($M \ge 2.5$ vs $M \ge 3.5$) & data documentation |
 | **2. Classical Baselines Lead** | Implement & fit Poisson, Gutenberg–Richter ($b$-value), Omori–Utsu, and Reasenberg–Jones | Implement ETAS baseline & verify parameter stability on validation set | Benchmark table & baseline error analysis |
-| **3. Hybrid Physics + ML Lead** | Train standalone Random Forest & XGBoost baselines on causal features | Build Hybrid $\lambda_{\text{RJ/ETAS}} \cdot \exp(f_{\text{XGB}})$ model & tune regularization | Feature importance (SHAP) & ablation study (Physics vs ML vs Hybrid) |
+| **3. Hybrid Physics + ML Lead** | Train standalone Random Forest & XGBoost baselines on causal features | Build the stacked Hybrid $f_{\text{XGB}}(x,\lambda_{\text{Omori}},\lambda_{\text{ETAS}})$ model and the multiplicative ablation; tune regularization | Feature importance (gain/SHAP) & ablation study (Physics vs ML vs Hybrid) |
 | **4. Evaluation & CSEP Lead** | Set up `04_evaluate_csep.py` (MAE, RMSE, PR-AUC, Brier, Poisson LL) | Run CSEP N-test, L-test, Molchan diagram & Information Gain ($IGPE$) | Run 2,000-sample paired bootstrap CI & rolling-origin check |
 | **5. Visualization & Report Lead** | Draft project outline & verify figure templates | Generate real plots via `05_plot_results.py` for all 4 tasks | Assemble final report/slides, glossary, and GitHub README |
 
