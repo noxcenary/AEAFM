@@ -1,12 +1,11 @@
 # Earthquake Aftershock Forecasting: Complete Evaluation-First Guide
 
-> **Scope & Design Choices:** Built for a **5-person team over 2–3 weeks (2–5 hrs/day)** starting from zero. Uses a **dense regional catalog (California, $M \ge 2.5$)**, evaluates **all four tasks** (occurrence, counts, spatial, magnitude), benchmarks against **Poisson, Omori-Utsu, Gutenberg-Richter, Reasenberg–Jones, ETAS, Random Forest, and XGBoost**, and targets a **Hybrid Physics + ML** model that runs comfortably on a laptop CPU.
+> **Scope & Design Choices:**  Uses a **dense regional catalog (California, $M \ge 2.5$)**, evaluates **all four tasks** (occurrence, counts, spatial, magnitude), benchmarks against **Poisson, Omori-Utsu, Gutenberg-Richter, Reasenberg–Jones, ETAS, Random Forest, and XGBoost**, and targets a **Hybrid Physics + ML** model that runs comfortably on a laptop CPU.
 
 ---
 
 ## 1. Foundations from Scratch (Seismology + Statistics)
 
-Before touching any model or metric, make sure everyone on the team shares the same mental model of what an earthquake catalog is and why standard machine-learning rules break on it.
 
 ### 1.1 Seismology Basics
 
@@ -245,9 +244,9 @@ python 05_plot_results.py
 
 ---
 
-## 9. 2–3 Week Project Roadmap (5 Members, 2–5 hrs/day)
+## 9. Expected time 
 
-| Member Role | Week 1: Data & Classical Baselines | Week 2: Hybrid Model & CSEP Eval | Week 3 (Buffer): Significance & Report |
+| Phases | Week 1: Data & Classical Baselines | Week 2: Hybrid Model & CSEP Eval | Week 3 (Buffer): Significance & Report |
 | :--- | :--- | :--- | :--- |
 | **1. Data & Completeness Lead** | Run `01_download_usgs.py`, compute $M_c$ via MAXC, build Gardner–Knopoff sequences & 70/15/15 split | Build $0.1^\circ \times 0.1^\circ$ spatial grids & early-6h causal features | Sensitivity check ($M \ge 2.5$ vs $M \ge 3.5$) & data documentation |
 | **2. Classical Baselines Lead** | Implement & fit Poisson, Gutenberg–Richter ($b$-value), Omori–Utsu, and Reasenberg–Jones | Implement ETAS baseline & verify parameter stability on validation set | Benchmark table & baseline error analysis |
